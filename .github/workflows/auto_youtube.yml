@@ -8,11 +8,11 @@ on:
       video_type:
         description: "Video format (normal or shorts)"
         required: true
-        default: "normal"
+        default: "shorts"
         type: choice
         options:
-          - normal
           - shorts
+          - normal
       topic_override:
         description: "Optional custom topic (leave blank for auto-research)"
         required: false
@@ -43,7 +43,7 @@ jobs:
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
-          VIDEO_TYPE: ${{ github.event.inputs.video_type || 'normal' }}
+          VIDEO_TYPE: ${{ github.event.inputs.video_type || 'shorts' }}
           TOPIC_OVERRIDE: ${{ github.event.inputs.topic_override || '' }}
         run: |
           cat <<EOF > .env
@@ -54,22 +54,18 @@ jobs:
           python -u - << 'PYEOF'
           import os
           import sys
+          import time
           import traceback
           from google.oauth2.credentials import Credentials
           from google.auth.transport.requests import Request
           from googleapiclient.discovery import build
+          from googleapiclient.errors import HttpError
           from googleapiclient.http import MediaFileUpload
 
           from studio.runner import run_pipeline_thread
           from studio.state import state
 
-          try:
-              # 1. Verify required secrets and YouTube auth BEFORE rendering
-              for key in ("GEMINI_API_KEY", "YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN"):
-                  if not os.environ.get(key):
-                      raise RuntimeError(f"Missing or empty GitHub Secret: {key}")
-
-              print("Verifying YouTube OAuth credentials...", flush=True)
+          def make_youtube_client():
               creds = Credentials(
                   token=None,
                   refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"],
@@ -82,13 +78,22 @@ jobs:
                   ],
               )
               creds.refresh(Request())
-              youtube = build("youtube", "v3", credentials=creds)
-              ch = youtube.channels().list(part="snippet", mine=True).execute()
+              return build("youtube", "v3", credentials=creds, cache_discovery=False)
+
+          try:
+              # 1. Verify required secrets and YouTube auth BEFORE rendering
+              for key in ("GEMINI_API_KEY", "YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN"):
+                  if not os.environ.get(key):
+                      raise RuntimeError(f"Missing or empty GitHub Secret: {key}")
+
+              print("Verifying YouTube OAuth credentials...", flush=True)
+              yt_check = make_youtube_client()
+              ch = yt_check.channels().list(part="snippet", mine=True).execute()
               ch_title = ch["items"][0]["snippet"]["title"] if ch.get("items") else "Unknown Channel"
               print(f"YouTube auth OK — connected to: {ch_title}", flush=True)
 
               # 2. Run the video generation pipeline
-              video_type = os.environ.get("VIDEO_TYPE", "normal")
+              video_type = os.environ.get("VIDEO_TYPE", "shorts")
               topic_override = os.environ.get("TOPIC_OVERRIDE", "")
               print(f"Starting headless pipeline (type={video_type})...", flush=True)
               run_pipeline_thread(
@@ -104,7 +109,9 @@ jobs:
               if not video_path or not os.path.exists(video_path):
                   raise FileNotFoundError(f"Output video not found at: {video_path}")
 
-              # 3. Upload video as Private
+              # 3. Open a FRESH YouTube connection right before uploading
+              youtube = make_youtube_client()
+
               research = state.get("research") or {}
               script = state.get("script") or {}
               title = (script.get("title") or research.get("video_title") or "AI Generated Video")[:100]
@@ -125,11 +132,34 @@ jobs:
               }
 
               print(f"Uploading '{title}' from {video_path}...", flush=True)
-              media = MediaFileUpload(video_path, chunksize=-1, resumable=True)
+              media = MediaFileUpload(
+                  video_path,
+                  chunksize=8 * 1024 * 1024,
+                  resumable=True,
+              )
               request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+
               response = None
+              retries = 0
               while response is None:
-                  _, response = request.next_chunk()
+                  try:
+                      status, response = request.next_chunk()
+                      if status:
+                          print(f"Upload progress: {int(status.progress() * 100)}%", flush=True)
+                      retries = 0
+                  except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError, HttpError) as e:
+                      if isinstance(e, HttpError) and e.resp.status not in (500, 502, 503, 504):
+                          raise
+                      retries += 1
+                      if retries > 5:
+                          raise
+                      http_obj = getattr(request, "http", None)
+                      inner_http = getattr(http_obj, "http", http_obj)
+                      if hasattr(inner_http, "connections"):
+                          inner_http.connections.clear()
+                      wait = 2 ** retries
+                      print(f"Upload hiccup ({e}); retrying in {wait}s ({retries}/5)...", flush=True)
+                      time.sleep(wait)
 
               video_id = response["id"]
               print(f"Upload complete: https://youtu.be/{video_id}", flush=True)
