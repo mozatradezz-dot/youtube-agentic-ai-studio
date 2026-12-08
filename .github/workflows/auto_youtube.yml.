@@ -1,0 +1,42 @@
+name: Auto YouTube
+on:
+  schedule: [{cron: "0 14 * * *"}]
+  workflow_dispatch:
+    inputs:
+      video_type: {type: choice, options: [shorts, normal], default: shorts}
+      topic_override: {type: string, default: ""}
+      privacy_status: {type: choice, options: [private, unlisted, public], default: private}
+      check_only: {type: boolean, default: false}
+permissions: {contents: write}
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+      YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+      YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+      YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11", cache: pip}
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - run: pip install -r requirements.txt
+      - run: python -u run.py --check
+      - if: ${{ github.event_name == 'schedule' || !inputs.check_only }}
+        run: |
+          python -u run.py --video-type "${{ inputs.video_type || 'shorts' }}" \
+            --privacy "${{ inputs.privacy_status || 'private' }}" \
+            ${{ inputs.topic_override && format('--topic "{0}"', inputs.topic_override) || '' }} 2>&1 | tee out.log
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: video, path: "out/\nout.log", retention-days: 3, if-no-files-found: ignore}
+      - if: success() && github.event_name == 'schedule'
+        run: |
+          git config user.name github-actions; git config user.email actions@github.com
+          git add topics.json; git diff --cached --quiet || (git commit -m "mark topic used" && git push)
