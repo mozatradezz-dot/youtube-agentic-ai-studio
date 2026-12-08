@@ -2,4 +2,10 @@ requests
 edge-tts
 google-api-python-client
 google-auth
+google-genai
+openai
+anthropic
+flask
+numpy
+pillow
 pytest
