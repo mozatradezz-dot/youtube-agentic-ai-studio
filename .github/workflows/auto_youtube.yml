@@ -1,0 +1,138 @@
+name: Autonomous YouTube Pipeline
+
+on:
+  schedule:
+    - cron: "0 14 * * *" # Runs daily at 14:00 UTC
+  workflow_dispatch:
+    inputs:
+      video_type:
+        description: "Video format (normal or shorts)"
+        required: true
+        default: "normal"
+        type: choice
+        options:
+          - normal
+          - shorts
+      topic_override:
+        description: "Optional custom topic (leave blank for auto-research)"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  generate-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg and Python dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install -r requirements.txt
+
+      - name: Generate video and upload to YouTube (Private)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          VIDEO_TYPE: ${{ github.event.inputs.video_type || 'normal' }}
+          TOPIC_OVERRIDE: ${{ github.event.inputs.topic_override || '' }}
+        run: |
+          cat <<EOF > .env
+          GEMINI_API_KEY=${GEMINI_API_KEY}
+          PEXELS_API_KEY=${PEXELS_API_KEY}
+          EOF
+
+          python - << 'PYEOF'
+          import os
+          import sys
+          from google.oauth2.credentials import Credentials
+          from google.auth.transport.requests import Request
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaFileUpload
+
+          from studio.runner import run_pipeline_thread
+          from studio.state import state
+
+          video_type = os.environ.get("VIDEO_TYPE", "normal")
+          topic_override = os.environ.get("TOPIC_OVERRIDE", "")
+
+          print(f"Starting headless pipeline (type={video_type})...")
+          run_pipeline_thread(
+              steps=["research", "script", "images", "narration", "music", "video"],
+              topic_override=topic_override,
+              video_type=video_type,
+          )
+
+          if state.get("error"):
+              print(f"Pipeline failed: {state['error']}", file=sys.stderr)
+              sys.exit(1)
+
+          video_path = state.get("video_path")
+          if not video_path or not os.path.exists(video_path):
+              print("No output video file was produced.", file=sys.stderr)
+              sys.exit(1)
+
+          research = state.get("research") or {}
+          script = state.get("script") or {}
+          title = (script.get("title") or research.get("video_title") or "AI Generated Video")[:100]
+          description = state.get("description") or ""
+          tags = script.get("tags") or research.get("tags") or []
+
+          creds = Credentials(
+              token=None,
+              refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"],
+              token_uri="https://oauth2.googleapis.com/token",
+              client_id=os.environ["YOUTUBE_CLIENT_ID"],
+              client_secret=os.environ["YOUTUBE_CLIENT_SECRET"],
+              scopes=[
+                  "https://www.googleapis.com/auth/youtube.upload",
+                  "https://www.googleapis.com/auth/youtube",
+              ],
+          )
+          creds.refresh(Request())
+
+          youtube = build("youtube", "v3", credentials=creds)
+          body = {
+              "snippet": {
+                  "title": title,
+                  "description": description,
+                  "tags": tags[:15],
+                  "categoryId": "22",
+              },
+              "status": {
+                  "privacyStatus": "private",
+                  "selfDeclaredMadeForKids": False,
+              },
+          }
+
+          print(f"Uploading '{title}' from {video_path}...")
+          media = MediaFileUpload(video_path, chunksize=-1, resumable=True)
+          request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+          response = None
+          while response is None:
+              _, response = request.next_chunk()
+
+          video_id = response["id"]
+          print(f"Upload complete: https://youtu.be/{video_id}")
+
+          thumb_path = state.get("thumb_path")
+          if thumb_path and os.path.exists(thumb_path):
+              try:
+                  youtube.thumbnails().set(
+                      videoId=video_id,
+                      media_body=MediaFileUpload(thumb_path),
+                  ).execute()
+                  print("Thumbnail uploaded.")
+              except Exception as e:
+                  print(f"Thumbnail upload skipped (non-fatal): {e}")
+          PYEOF
+      
